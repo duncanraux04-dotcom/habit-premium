@@ -1,0 +1,2540 @@
+/**
+ * Habit Tracker — “Premium” UI (Apple/Nike vibe)
+ * Front-end prototype: React + Tailwind + framer-motion
+ *
+ * Features included:
+ * - Habits with recurrence (daily/weekly/monthly/quarterly/annual/custom interval)
+ * - “Make it tiny” suggestion (auto + editable)
+ * - Habit “programs” (levels that unlock progressively)
+ * - Tags (create/edit/delete) + assign per habit
+ * - Triggers: "After/Before [behavior], I do [habit]" with preset behaviors
+ * - XP + Levels + Ranks + Bonuses
+ * - Achievements: repeatable, multiplier scaling, frequent small XP + occasional big XP
+ * - Goals (create) + link goals to habits
+ * - Friends leaderboard (mock) like “rank ladder”
+ * - Check habit => celebration animation + random encouragement
+ * - Daily completion percentage based on checked habits
+ *
+ * Notes:
+ * - Data persisted in localStorage
+ * - Friends leaderboard is mock; replace with backend later
+ *
+ * Setup:
+ * 1) npm create vite@latest habit-premium -- --template react
+ * 2) cd habit-premium
+ * 3) npm i framer-motion lucide-react
+ * 4) Add Tailwind (vite + tailwind install) and paste this file as src/App.jsx
+ * 5) npm run dev
+ */
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  Plus,
+  Check,
+  X,
+  Pencil,
+  Tag,
+  Trophy,
+  Target,
+  Flame,
+  Zap,
+  Users,
+  ChevronLeft,
+  ChevronRight,
+  Sparkles,
+  Clock,
+  Repeat,
+  Layers,
+  CheckCircle2,
+} from "lucide-react";
+
+// ------------------------
+// Utilities
+// ------------------------
+const uid = () =>
+  Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const addDaysISO = (iso, delta) => {
+  const d = new Date(iso + "T00:00:00");
+  d.setDate(d.getDate() + delta);
+  return d.toISOString().slice(0, 10);
+};
+const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+
+function loadLS(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+function saveLS(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+// XP curve: level grows with sqrt-ish curve
+function levelFromXp(xp) {
+  const maxLevel = 100;
+  const xpForMax = 120 * maxLevel * maxLevel;
+
+  const lvl =
+    Math.floor(Math.sqrt((xp / xpForMax) * (maxLevel * maxLevel))) + 1;
+  return Math.min(lvl, maxLevel);
+}
+function xpToNextLevel(xp) {
+  const lvl = levelFromXp(xp);
+  const nextLvlXp = 120 * (lvl * lvl);
+  return Math.max(0, nextLvlXp - xp);
+}
+function progressToNextLevel(xp) {
+  const lvl = levelFromXp(xp);
+  const curStart = 120 * ((lvl - 1) * (lvl - 1));
+  const next = 120 * (lvl * lvl);
+  const p = (xp - curStart) / (next - curStart);
+  return clamp(p, 0, 1);
+}
+
+// Rank ladder (Valorant-like “tiers”)
+const RANKS = [
+  { name: "Iron", minLevel: 1 },
+  { name: "Bronze", minLevel: 10 },
+  { name: "Silver", minLevel: 20 },
+  { name: "Gold", minLevel: 30 },
+  { name: "Platinum", minLevel: 45 },
+  { name: "Diamond", minLevel: 60 },
+  { name: "Ascendant", minLevel: 75 },
+  { name: "Immortal", minLevel: 90 },
+  { name: "Radiant", minLevel: 100 },
+];
+function rankFromLevel(level) {
+  let r = RANKS[0].name;
+  for (const rr of RANKS) if (level >= rr.minLevel) r = rr.name;
+  return r;
+}
+
+// Recurrence options
+const RECURRENCE_PRESETS = [
+  { label: "Daily", unit: "day", interval: 1 },
+  { label: "Weekly", unit: "week", interval: 1 },
+  { label: "Monthly", unit: "month", interval: 1 },
+  { label: "Quarterly", unit: "month", interval: 3 },
+  { label: "Yearly", unit: "year", interval: 1 },
+];
+
+// Trigger behaviors (preset)
+const BEHAVIORS = [
+  { id: "wake", label: "waking up" },
+  { id: "coffee", label: "having coffee/tea" },
+  { id: "breakfast", label: "finishing breakfast" },
+  { id: "shower", label: "taking a shower" },
+  { id: "commute", label: "starting commute" },
+  { id: "lunch", label: "finishing lunch" },
+  { id: "work_end", label: "closing work for the day" },
+  { id: "gym", label: "entering the gym" },
+  { id: "dinner", label: "finishing dinner" },
+  { id: "brush", label: "brushing teeth" },
+  { id: "bed", label: "getting into bed" },
+];
+
+// Encouragement phrases
+const ENCOURAGEMENT = [
+  "Clean rep. Keep stacking wins.",
+  "That’s how momentum is built.",
+  "One more day in the bank.",
+  "You’re becoming the type of person who does it.",
+  "Tiny action, massive trajectory.",
+  "Discipline looks good on you.",
+  "Consistency: undefeated.",
+  "You didn’t feel like it, and you did it anyway.",
+  "Quiet progress. Loud results later.",
+  "That’s a pro move.",
+];
+
+// Tiny-habit suggestion (simple heuristic)
+function tinySuggestionFor(name) {
+  const s = name.toLowerCase();
+  if (s.includes("read") || s.includes("book") || s.includes("lire"))
+    return "Read 1 page.";
+  if (s.includes("medit") || s.includes("breath") || s.includes("resp"))
+    return "Breathe for 30 seconds.";
+  if (s.includes("workout") || s.includes("train") || s.includes("sport"))
+    return "Do 1 push-up.";
+  if (s.includes("journal") || s.includes("write") || s.includes("écrire"))
+    return "Write 1 sentence.";
+  if (s.includes("water") || s.includes("hydr"))
+    return "Drink 3 sips of water.";
+  if (s.includes("walk") || s.includes("marche")) return "Walk for 2 minutes.";
+  return "Make it so easy you can’t say no (e.g. 30 seconds).";
+}
+
+// Habit “Programs” (level plans)
+const PROGRAMS = [
+  {
+    id: "read_more",
+    title: "Read more",
+    description: "Build from micro-reading to deep focus.",
+    steps: [
+      {
+        title: "Week 1",
+        target: "1 page/day",
+        days: 7,
+        xpBonusOnComplete: 120,
+      },
+      { title: "Week 2", target: "5 min/day", days: 7, xpBonusOnComplete: 160 },
+      {
+        title: "Week 3-4",
+        target: "10 min/day",
+        days: 14,
+        xpBonusOnComplete: 240,
+      },
+      {
+        title: "Month 2",
+        target: "20 min/day",
+        days: 30,
+        xpBonusOnComplete: 360,
+      },
+      {
+        title: "Month 3+",
+        target: "30 min/day",
+        days: 30,
+        xpBonusOnComplete: 500,
+      },
+    ],
+    suggestedHabitName: "Read",
+  },
+  {
+    id: "train_more",
+    title: "Train more",
+    description: "From minimum viable movement to habit athlete.",
+    steps: [
+      {
+        title: "Week 1",
+        target: "2 min movement/day",
+        days: 7,
+        xpBonusOnComplete: 120,
+      },
+      { title: "Week 2", target: "5 min/day", days: 7, xpBonusOnComplete: 160 },
+      {
+        title: "Week 3-4",
+        target: "10 min/day",
+        days: 14,
+        xpBonusOnComplete: 240,
+      },
+      {
+        title: "Month 2",
+        target: "20 min/day",
+        days: 30,
+        xpBonusOnComplete: 360,
+      },
+      {
+        title: "Month 3+",
+        target: "30-45 min/day",
+        days: 30,
+        xpBonusOnComplete: 500,
+      },
+    ],
+    suggestedHabitName: "Workout",
+  },
+  {
+    id: "meditate_more",
+    title: "Meditate",
+    description: "Nervous system hygiene you can actually keep.",
+    steps: [
+      {
+        title: "Week 1",
+        target: "30 sec/day",
+        days: 7,
+        xpBonusOnComplete: 120,
+      },
+      { title: "Week 2", target: "2 min/day", days: 7, xpBonusOnComplete: 160 },
+      {
+        title: "Week 3-4",
+        target: "5 min/day",
+        days: 14,
+        xpBonusOnComplete: 240,
+      },
+      {
+        title: "Month 2",
+        target: "10 min/day",
+        days: 30,
+        xpBonusOnComplete: 360,
+      },
+      {
+        title: "Month 3+",
+        target: "15 min/day",
+        days: 30,
+        xpBonusOnComplete: 500,
+      },
+    ],
+    suggestedHabitName: "Meditate",
+  },
+];
+
+// Achievements (repeatable)
+const ACHIEVEMENTS = [
+  {
+    id: "first_check",
+    title: "First Blood",
+    description: "Check any habit once.",
+    type: "checks_total",
+    threshold: 1,
+    baseXp: 120,
+    repeatable: false,
+  },
+  {
+    id: "streak_3",
+    title: "3-Day Streak",
+    description: "Hit 3 days in a row with at least one check.",
+    type: "streak_days",
+    threshold: 3,
+    baseXp: 220,
+    repeatable: true,
+    multiplier: 1.35,
+  },
+  {
+    id: "perfect_day",
+    title: "Perfect Day",
+    description: "Check 100% of your active habits in a day.",
+    type: "perfect_day",
+    threshold: 1,
+    baseXp: 300,
+    repeatable: true,
+    multiplier: 1.25,
+  },
+  {
+    id: "checks_25",
+    title: "Volume Builder",
+    description: "Accumulate 25 total checks.",
+    type: "checks_total",
+    threshold: 25,
+    baseXp: 500,
+    repeatable: true,
+    multiplier: 1.2,
+  },
+  {
+    id: "program_step",
+    title: "Level Up",
+    description: "Complete a program step.",
+    type: "program_step_complete",
+    threshold: 1,
+    baseXp: 280,
+    repeatable: true,
+    multiplier: 1.3,
+  },
+];
+
+// Bonuses unlocked by level
+const BONUSES = [
+  { minLevel: 5, title: "Momentum Boost", perk: "+5% XP from habit checks." },
+  { minLevel: 10, title: "Focus Mode", perk: "Daily checklist quick view." },
+  {
+    minLevel: 15,
+    title: "Combo Multiplier",
+    perk: "Extra XP for 3+ habits checked in one day.",
+  },
+  {
+    minLevel: 22,
+    title: "Streak Insurance",
+    perk: "Miss 1 day per month without breaking streak.",
+  },
+  { minLevel: 30, title: "Elite Routine", perk: "+10% XP from achievements." },
+];
+
+// ------------------------
+// Default state
+// ------------------------
+const DEFAULT_STATE = {
+  profile: {
+    xp: 0,
+    createdAt: Date.now(),
+  },
+  tags: [
+    { id: "tag_health", name: "Health" },
+    { id: "tag_mind", name: "Mind" },
+    { id: "tag_work", name: "Work" },
+    { id: "tag_relationships", name: "Relationships" },
+  ],
+  goals: [
+    {
+      id: "goal_1",
+      title: "Become consistent with reading",
+      description: "Build a daily reading identity.",
+    },
+  ],
+  habits: [
+    {
+      id: "habit_1",
+      name: "Read",
+      tiny: "Read 1 page.",
+      recurrence: { unit: "day", interval: 1 },
+      tags: ["tag_mind"],
+      trigger: { when: "after", behaviorId: "breakfast" },
+      goalIds: ["goal_1"],
+      program: { programId: "read_more", stepIndex: 0, stepProgressDays: 0 },
+      createdAt: Date.now(),
+      archived: false,
+    },
+  ],
+  logs: {
+    // dateISO: { checkedHabitIds: [], xpEarned: number, encouragement: string }
+  },
+  achievementCounts: {
+    // achievementId: number times earned
+  },
+};
+
+const LS_KEY = "habit_premium_v1";
+
+// ------------------------
+// UI primitives (Tailwind)
+// ------------------------
+function Pill({ children, className = "" }) {
+  return (
+    <span
+      className={
+        "inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-white/80 " +
+        className
+      }
+    >
+      {children}
+    </span>
+  );
+}
+
+function Card({ children, className = "" }) {
+  return (
+    <div
+      className={
+        "rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.08] to-white/[0.03] shadow-[0_20px_60px_-20px_rgba(0,0,0,0.8)] backdrop-blur-xl " +
+        className
+      }
+    >
+      {children}
+    </div>
+  );
+}
+
+function Button({
+  children,
+  onClick,
+  variant = "primary",
+  className = "",
+  disabled,
+}) {
+  const base =
+    "inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition active:scale-[0.99] disabled:opacity-50 disabled:pointer-events-none";
+  const styles =
+    variant === "primary"
+      ? "bg-white text-black hover:bg-white/90"
+      : variant === "ghost"
+      ? "bg-white/5 text-white hover:bg-white/10 border border-white/10"
+      : variant === "danger"
+      ? "bg-red-500/90 text-white hover:bg-red-500"
+      : "bg-white/5 text-white hover:bg-white/10 border border-white/10";
+  return (
+    <button
+      disabled={disabled}
+      onClick={onClick}
+      className={`${base} ${styles} ${className}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Input({ value, onChange, placeholder, className = "" }) {
+  return (
+    <input
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      className={
+        "w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-sm text-white placeholder:text-white/30 outline-none focus:border-white/20 " +
+        className
+      }
+    />
+  );
+}
+
+function Select({ value, onChange, options, className = "" }) {
+  return (
+    <select
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={
+        "w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-sm text-white outline-none focus:border-white/20 " +
+        className
+      }
+    >
+      {options.map((o) => (
+        <option key={o.value} value={o.value} className="bg-black text-white">
+          {o.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+function MultiSelectDropdown({
+  title,
+  items,
+  selectedIds,
+  onToggle,
+  emptyText = "Nothing here yet.",
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  const selectedCount = selectedIds.length;
+  const selectedLabels = items
+    .filter((it) => selectedIds.includes(it.id))
+    .map((it) => it.label)
+    .slice(0, 2);
+
+  const summary =
+    selectedCount === 0
+      ? "Select…"
+      : selectedCount <= 2
+      ? selectedLabels.join(", ")
+      : `${selectedLabels.join(", ")} +${selectedCount - 2}`;
+
+  return (
+    <div className="relative" ref={ref}>
+      <div className="text-xs text-white/60">{title}</div>
+
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="mt-2 flex w-full items-center justify-between rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-sm text-white hover:border-white/20"
+      >
+        <span className={selectedCount === 0 ? "text-white/40" : "text-white"}>
+          {summary}
+        </span>
+        <span className="text-white/40">▾</span>
+      </button>
+
+      {open && (
+        <>
+          <button
+            type="button"
+            className="fixed inset-0 z-40 cursor-default"
+            onClick={() => setOpen(false)}
+            aria-label="Close"
+          />
+          <div className="absolute left-0 right-0 z-[9999] mt-2 max-h-56 overflow-auto rounded-2xl border border-white/10 bg-black/90 p-2 backdrop-blur-xl">
+            {items.length === 0 ? (
+              <div className="px-3 py-2 text-xs text-white/50">{emptyText}</div>
+            ) : (
+              items.map((it) => {
+                const on = selectedIds.includes(it.id);
+                return (
+                  <button
+                    type="button"
+                    key={it.id}
+                    onClick={() => onToggle(it.id)}
+                    className={
+                      "flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm transition " +
+                      (on
+                        ? "bg-white text-black"
+                        : "text-white/80 hover:bg-white/10")
+                    }
+                  >
+                    <span className="truncate">{it.label}</span>
+                    <span className={on ? "text-black/70" : "text-white/30"}>
+                      {on ? "✓" : ""}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+function Divider() {
+  return <div className="my-4 h-px bg-white/10" />;
+}
+
+// ------------------------
+// Celebration (simple “premium pop”)
+// ------------------------
+function Celebration({ open, message, onDone }) {
+  const particles = useMemo(
+    () => Array.from({ length: 16 }).map((_, i) => i),
+    []
+  );
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => onDone?.(), 2100);
+    return () => clearTimeout(t);
+  }, [open, onDone]);
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+        >
+          <motion.div
+            className="absolute inset-0 bg-black/55 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+          />
+          <motion.div
+            className="relative mx-4 w-full max-w-md overflow-hidden rounded-3xl border border-white/15 bg-gradient-to-b from-white/[0.30] to-white/[0.20] p-6 shadow-[0_40px_120px_-40px_rgba(0,0,0,0.9)]"
+            initial={{ scale: 0.92, y: 14, opacity: 0 }}
+            animate={{ scale: 1, y: 0, opacity: 1 }}
+            exit={{ scale: 0.98, y: 10, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 340, damping: 26 }}
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="grid h-10 w-10 place-items-center rounded-2xl bg-white text-black">
+                  <Sparkles size={18} />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-white">Nice.</div>
+                  <div className="text-xs text-white/60">Habit checked</div>
+                </div>
+              </div>
+              <Pill className="border-white/15 bg-white/10">
+                <Zap size={14} /> +XP
+              </Pill>
+            </div>
+
+            <div className="mt-4 text-base font-semibold text-white">
+              {message}
+            </div>
+
+            <div className="pointer-events-none absolute inset-0">
+              {particles.map((i) => (
+                <motion.span
+                  key={i}
+                  className="absolute left-1/2 top-1/2 h-1.5 w-1.5 rounded-full bg-white/80"
+                  initial={{ x: 0, y: 0, opacity: 0 }}
+                  animate={{
+                    x:
+                      (Math.cos((i / particles.length) * Math.PI * 2) * 160) |
+                      0,
+                    y:
+                      (Math.sin((i / particles.length) * Math.PI * 2) * 120) |
+                      0,
+                    opacity: [0, 1, 0],
+                    scale: [1, 1.2, 0.9],
+                  }}
+                  transition={{ duration: 0.9, ease: "easeOut" }}
+                />
+              ))}
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+// ------------------------
+// Core App
+// ------------------------
+export default function App() {
+  const [state, setState] = useState(() => loadLS(LS_KEY, DEFAULT_STATE));
+  window.__setState = setState;
+  const [tab, setTab] = useState("today"); // today | habits | goals | ranks
+  const [toast, setToast] = useState(null);
+  const [levelUp, setLevelUp] = useState({
+    open: false,
+    level: 1,
+    rank: "Iron",
+  });
+  const prevXpRef = useRef(state.profile.xp);
+  // “modals”
+  const [habitEditor, setHabitEditor] = useState({
+    open: false,
+    habitId: null,
+    mode: "create",
+  });
+  const [tagEditor, setTagEditor] = useState({ open: false });
+  const [goalEditor, setGoalEditor] = useState({
+    open: false,
+    mode: "create", // "create" | "edit"
+    goalId: null,
+  });
+  // persist
+  useEffect(() => saveLS(LS_KEY, state), [state]);
+  useEffect(() => {
+    const prevXp = prevXpRef.current;
+    const prevLevel = levelFromXp(prevXp);
+    const newLevel = levelFromXp(state.profile.xp);
+
+    if (newLevel > prevLevel) {
+      setLevelUp({
+        open: true,
+        level: newLevel,
+        rank: rankFromLevel(newLevel),
+      });
+    }
+
+    prevXpRef.current = state.profile.xp;
+  }, [state.profile.xp]);
+  const today = todayISO();
+  const [selectedDate, setSelectedDate] = useState(today);
+  const date = selectedDate;
+  const log = state.logs[date] || {
+    checkedHabitIds: [],
+    xpEarned: 0,
+    encouragement: "",
+  };
+
+  const activeHabits = useMemo(() => {
+    const dow = new Date(date).getDay(); // 0=Sun ... 6=Sat
+    return state.habits
+      .filter((h) => !h.archived)
+      .filter((h) => {
+        const r = h.recurrence;
+        if (!r) return true;
+
+        // Si Daily avec sélection de jours, on filtre
+        if (
+          r.unit === "day" &&
+          (r.interval || 1) === 1 &&
+          Array.isArray(r.daysOfWeek)
+        ) {
+          return r.daysOfWeek.includes(dow);
+        }
+
+        return true;
+      });
+  }, [state.habits, date]);
+  const checkedSet = useMemo(
+    () => new Set(log.checkedHabitIds),
+    [log.checkedHabitIds]
+  );
+
+  const completionPct = useMemo(() => {
+    if (activeHabits.length === 0) return 0;
+    return Math.round((checkedSet.size / activeHabits.length) * 100);
+  }, [activeHabits.length, checkedSet.size]);
+
+  const level = useMemo(
+    () => levelFromXp(state.profile.xp),
+    [state.profile.xp]
+  );
+  const rank = useMemo(() => rankFromLevel(level), [level]);
+
+  const unlockedBonuses = useMemo(
+    () => BONUSES.filter((b) => level >= b.minLevel),
+    [level]
+  );
+
+  // friends mock leaderboard (derive rank from XP)
+  const friends = useMemo(() => {
+    const lvl = levelFromXp(state.profile.xp);
+    return [
+      {
+        id: "me",
+        name: state.profile.name || "Duncan",
+        xp: state.profile.xp,
+        level: lvl,
+        rank: rankFromLevel(lvl),
+      },
+    ];
+  }, [state.profile.xp, state.profile.name]);
+
+  // Stats for achievements
+  const totalChecks = useMemo(() => {
+    let c = 0;
+    for (const d in state.logs)
+      c += state.logs[d]?.checkedHabitIds?.length || 0;
+    return c;
+  }, [state.logs]);
+
+  const streakDays = useMemo(() => {
+    // consecutive days ending today with >= 1 check
+    let streak = 0;
+    const end = new Date(date);
+    for (let i = 0; i < 3650; i++) {
+      const dd = new Date(end);
+      dd.setDate(end.getDate() - i);
+      const iso = dd.toISOString().slice(0, 10);
+      const l = state.logs[iso];
+      if (l && (l.checkedHabitIds?.length || 0) > 0) streak++;
+      else break;
+    }
+    return streak;
+  }, [state.logs, date]);
+
+  // XP rules
+  function xpFromHabitCheck() {
+    // small frequent XP: base 12, plus slight scaling with level
+    const base = 12;
+    const scaled = Math.round(base + level * 0.6);
+
+    // bonus perks
+    const momentum = level >= 5 ? 1.05 : 1;
+    const combo = level >= 15 ? 1.08 : 1; // small combo factor; bigger handled separately
+    return Math.round(scaled * momentum * combo);
+  }
+
+  function xpFromAchievement(a, timesEarned) {
+    const mult = a.repeatable ? Math.pow(a.multiplier || 1.2, timesEarned) : 1;
+    const elite = level >= 30 ? 1.1 : 1;
+    return Math.round(a.baseXp * mult * elite);
+  }
+
+  // Completion check
+  function toggleHabitCheck(habitId) {
+    const already = checkedSet.has(habitId);
+    const newChecked = already
+      ? log.checkedHabitIds.filter((x) => x !== habitId)
+      : [...log.checkedHabitIds, habitId];
+
+    let gainedXp = 0;
+    let phrase = log.encouragement || "";
+
+    if (!already) {
+      gainedXp += xpFromHabitCheck();
+      phrase = ENCOURAGEMENT[Math.floor(Math.random() * ENCOURAGEMENT.length)];
+      // setCelebrate({ open: true, msg: ... });
+    }
+
+    // combo bonus when checking 3+ habits in a day
+    const comboBonus =
+      level >= 15 && !already && newChecked.length >= 3 ? 18 : 0;
+
+    // update state first
+    const nextState = {
+      ...state,
+      profile: {
+        ...state.profile,
+        xp: state.profile.xp + gainedXp + comboBonus,
+      },
+      logs: {
+        ...state.logs,
+        [date]: {
+          checkedHabitIds: newChecked,
+          xpEarned: (log.xpEarned || 0) + gainedXp + comboBonus,
+          encouragement: phrase,
+        },
+      },
+    };
+
+    // program progress + achievements evaluation
+    const afterPrograms = applyProgramProgress(nextState, habitId, already);
+    const afterAchievements = applyAchievements(afterPrograms);
+
+    setState(afterAchievements);
+  }
+
+  function applyProgramProgress(s, habitId, alreadyWasChecked) {
+    // Only progress when newly checked
+    if (alreadyWasChecked) return s;
+
+    const habits = s.habits.map((h) => ({ ...h }));
+    const idx = habits.findIndex((h) => h.id === habitId);
+    if (idx === -1) return s;
+
+    const h = habits[idx];
+    if (!h.program?.programId) return s;
+
+    const program = PROGRAMS.find((p) => p.id === h.program.programId);
+    if (!program) return s;
+
+    const stepIndex = h.program.stepIndex || 0;
+    const step = program.steps[stepIndex];
+    if (!step) return s;
+
+    // Count “days progressed” per successful check
+    const newProgress = (h.program.stepProgressDays || 0) + 1;
+
+    // If completed step -> advance + bonus XP
+    if (newProgress >= step.days) {
+      const nextStepIndex = Math.min(program.steps.length - 1, stepIndex + 1);
+      habits[idx] = {
+        ...h,
+        tiny: `Target: ${program.steps[nextStepIndex]?.target || step.target}`,
+        program: {
+          programId: program.id,
+          stepIndex: nextStepIndex,
+          stepProgressDays: 0,
+        },
+      };
+
+      const bonus = step.xpBonusOnComplete || 0;
+      return {
+        ...s,
+        habits,
+        profile: { ...s.profile, xp: s.profile.xp + bonus },
+      };
+    }
+
+    habits[idx] = {
+      ...h,
+      program: {
+        ...h.program,
+        stepProgressDays: newProgress,
+      },
+    };
+
+    return { ...s, habits };
+  }
+
+  function applyAchievements(s) {
+    // Evaluate and grant achievements; repeatables can trigger again when condition met (with “cooldownless” logic),
+    // but we prevent spamming by only granting at most once per app action via a “best eligible” approach.
+    const counts = { ...(s.achievementCounts || {}) };
+
+    const activeCount = s.habits.filter((h) => !h.archived).length;
+    const todayLog = s.logs[date] || { checkedHabitIds: [] };
+    const perfect =
+      activeCount > 0 && todayLog.checkedHabitIds.length === activeCount;
+
+    // recompute derived stats
+    let checks = 0;
+    for (const d in s.logs) checks += s.logs[d]?.checkedHabitIds?.length || 0;
+
+    // streak ending today
+    let streak = 0;
+    const end = new Date(date);
+    for (let i = 0; i < 3650; i++) {
+      const dd = new Date(end);
+      dd.setDate(end.getDate() - i);
+      const iso = dd.toISOString().slice(0, 10);
+      const l = s.logs[iso];
+      if (l && (l.checkedHabitIds?.length || 0) > 0) streak++;
+      else break;
+    }
+
+    // program step completion detection:
+    // We infer it by checking if XP increased by a step bonus *and* a program exists; for prototype, grant when any program step index changed today.
+    // Implemented more cleanly by storing events; here we approximate.
+    let programStepEligible = false;
+    // If any habit has program progress reset today (step completed), we'd have given a bonus and reset progressDays to 0 while stepIndex advanced.
+    // We’ll detect “just advanced” by seeing any habit has stepProgressDays === 0 and stepIndex > 0 and today has at least 1 check.
+    if ((todayLog.checkedHabitIds?.length || 0) > 0) {
+      programStepEligible = s.habits.some(
+        (h) =>
+          h.program?.programId &&
+          (h.program.stepIndex || 0) > 0 &&
+          (h.program.stepProgressDays || 0) === 0
+      );
+    }
+
+    const eligible = [];
+
+    for (const a of ACHIEVEMENTS) {
+      const times = counts[a.id] || 0;
+
+      // Non-repeatables only once
+      if (!a.repeatable && times >= 1) continue;
+
+      let ok = false;
+      if (a.type === "checks_total")
+        ok =
+          checks >= a.threshold &&
+          (a.repeatable ? checks % a.threshold === 0 : true);
+      if (a.type === "streak_days")
+        ok =
+          streak >= a.threshold &&
+          (a.repeatable ? streak % a.threshold === 0 : true);
+      if (a.type === "perfect_day") ok = perfect;
+      if (a.type === "program_step_complete") ok = programStepEligible;
+
+      if (ok) eligible.push(a);
+    }
+
+    if (eligible.length === 0) return s;
+
+    // Choose the most “valuable” eligible achievement now (big XP feels premium)
+    eligible.sort((a, b) => (b.baseXp || 0) - (a.baseXp || 0));
+    const grant = eligible[0];
+
+    const timesEarned = counts[grant.id] || 0;
+    const gained = xpFromAchievement(grant, timesEarned);
+
+    counts[grant.id] = timesEarned + 1;
+
+    setToast({
+      title: "Achievement",
+      msg: `${grant.title} — +${gained} XP`,
+      icon: <Trophy size={16} />,
+    });
+
+    return {
+      ...s,
+      achievementCounts: counts,
+      profile: { ...s.profile, xp: s.profile.xp + gained },
+    };
+  }
+
+  // CRUD: habits
+  function upsertHabit(habit) {
+    setState((s) => {
+      const exists = s.habits.some((h) => h.id === habit.id);
+      const habits = exists
+        ? s.habits.map((h) => (h.id === habit.id ? habit : h))
+        : [habit, ...s.habits];
+      return { ...s, habits };
+    });
+  }
+  function archiveHabit(habitId) {
+    setState((s) => ({
+      ...s,
+      habits: s.habits.map((h) =>
+        h.id === habitId ? { ...h, archived: true } : h
+      ),
+    }));
+  }
+  function unarchiveHabit(habitId) {
+    setState((s) => ({
+      ...s,
+      habits: s.habits.map((h) =>
+        h.id === habitId ? { ...h, archived: false } : h
+      ),
+    }));
+  }
+  function deleteHabit(habitId) {
+    setState((s) => ({
+      ...s,
+      habits: s.habits.filter((h) => h.id !== habitId),
+    }));
+  }
+  // CRUD: tags
+  function addTag(name) {
+    const clean = name.trim();
+    if (!clean) return;
+    const id = "tag_" + uid();
+    setState((s) => ({ ...s, tags: [{ id, name: clean }, ...s.tags] }));
+  }
+  function renameTag(tagId, name) {
+    const clean = name.trim();
+    if (!clean) return;
+    setState((s) => ({
+      ...s,
+      tags: s.tags.map((t) => (t.id === tagId ? { ...t, name: clean } : t)),
+    }));
+  }
+  function deleteTag(tagId) {
+    setState((s) => ({
+      ...s,
+      tags: s.tags.filter((t) => t.id !== tagId),
+      habits: s.habits.map((h) => ({
+        ...h,
+        tags: (h.tags || []).filter((x) => x !== tagId),
+      })),
+    }));
+  }
+
+  // CRUD: goals
+  function addGoal(title, description) {
+    const t = title.trim();
+    if (!t) return;
+    const g = {
+      id: "goal_" + uid(),
+      title: t,
+      description: (description || "").trim(),
+    };
+    setState((s) => ({ ...s, goals: [g, ...s.goals] }));
+  }
+  function updateGoal(goalId, title, description) {
+    const t = (title || "").trim();
+    if (!t) return;
+
+    setState((s) => ({
+      ...s,
+      goals: s.goals.map((g) =>
+        g.id === goalId
+          ? { ...g, title: t, description: (description || "").trim() }
+          : g
+      ),
+    }));
+  }
+  function deleteGoal(goalId) {
+    setState((s) => ({
+      ...s,
+      goals: s.goals.filter((g) => g.id !== goalId),
+      habits: s.habits.map((h) => ({
+        ...h,
+        goalIds: (h.goalIds || []).filter((id) => id !== goalId),
+      })),
+    }));
+  }
+  function linkGoalToHabit(goalId, habitId, link) {
+    setState((s) => ({
+      ...s,
+      habits: s.habits.map((h) => {
+        if (h.id !== habitId) return h;
+        const set = new Set(h.goalIds || []);
+        if (link) set.add(goalId);
+        else set.delete(goalId);
+        return { ...h, goalIds: Array.from(set) };
+      }),
+    }));
+  }
+
+  // Tab nav
+  const tabs = [
+    { id: "today", label: "Today", icon: <Clock size={16} /> },
+    { id: "habits", label: "Habits", icon: <Repeat size={16} /> },
+    { id: "goals", label: "Goals", icon: <Target size={16} /> },
+    { id: "ranks", label: "Ranks", icon: <Users size={16} /> },
+  ];
+
+  return (
+    <div className="min-h-screen bg-black text-white">
+      {/* background */}
+      <div className="pointer-events-none fixed inset-0">
+        <div className="absolute -top-24 left-1/2 h-[520px] w-[520px] -translate-x-1/2 rounded-full bg-white/10 blur-[120px]" />
+        <div className="absolute bottom-0 left-0 h-[420px] w-[420px] rounded-full bg-white/5 blur-[120px]" />
+        <div className="absolute right-0 top-1/3 h-[340px] w-[340px] rounded-full bg-white/5 blur-[120px]" />
+      </div>
+
+      <div className="relative mx-auto max-w-6xl px-4 py-8">
+        {/* Header */}
+        <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-xs text-white/50">
+              <span className="inline-flex h-2 w-2 rounded-full bg-emerald-400/90" />
+              Premium Habit OS
+            </div>
+            <h1 className="mt-2 text-2xl font-semibold tracking-tight md:text-3xl">
+              Discipline, gamified.
+            </h1>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Pill className="border-white/15 bg-white/10">
+                <Layers size={14} /> Level {level}
+              </Pill>
+              <Pill className="border-white/15 bg-white/10">
+                <Flame size={14} /> {rank}
+              </Pill>
+              <Pill className="border-white/15 bg-white/10">
+                <Zap size={14} /> {state.profile.xp} XP
+              </Pill>
+              <Pill className="border-white/15 bg-white/10">
+                <Check size={14} /> {completionPct}% today
+              </Pill>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="ghost"
+              onClick={() => setTagEditor({ open: true })}
+            >
+              <Tag size={16} /> Tags
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() =>
+                setGoalEditor({ open: true, mode: "create", goalId: null })
+              }
+            >
+              <Target size={16} /> New goal
+            </Button>
+            <Button
+              onClick={() =>
+                setHabitEditor({ open: true, habitId: null, mode: "create" })
+              }
+            >
+              <Plus size={16} /> New habit
+            </Button>
+          </div>
+        </div>
+
+        {/* Level progress */}
+        <div className="mt-6 grid gap-4 md:grid-cols-3">
+          <Card className="p-5 md:col-span-2">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-white">Progress</div>
+              <div className="text-xs text-white/50">
+                {xpToNextLevel(state.profile.xp)} XP to next level
+              </div>
+            </div>
+            <div className="mt-3 h-3 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-white"
+                style={{
+                  width: `${Math.round(
+                    progressToNextLevel(state.profile.xp) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
+              {unlockedBonuses.length === 0 ? (
+                <div className="text-sm text-white/60">
+                  Hit Level 5 to unlock your first bonus.
+                </div>
+              ) : (
+                unlockedBonuses.slice(-4).map((b) => (
+                  <div
+                    key={b.title}
+                    className="rounded-2xl border border-white/10 bg-white/5 p-3"
+                  >
+                    <div className="text-sm font-semibold">{b.title}</div>
+                    <div className="mt-1 text-xs text-white/60">{b.perk}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          <Card className="p-5">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold">Today</div>
+              <Pill className="border-white/15 bg-white/10">
+                <Flame size={14} /> Streak {streakDays}d
+              </Pill>
+            </div>
+            <Divider />
+            <div className="text-xs text-white/60">Checks</div>
+            <div className="mt-1 text-2xl font-semibold">{checkedSet.size}</div>
+            <div className="mt-3 text-xs text-white/60">XP earned today</div>
+            <div className="mt-1 text-2xl font-semibold">
+              {log.xpEarned || 0}
+            </div>
+            <Divider />
+            <div className="text-xs text-white/60">Total checks</div>
+            <div className="mt-1 text-lg font-semibold">{totalChecks}</div>
+          </Card>
+        </div>
+
+        {/* Tabs */}
+        <div className="mt-6 flex flex-wrap gap-2">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={
+                "inline-flex items-center gap-2 rounded-2xl border px-4 py-2 text-sm transition " +
+                (tab === t.id
+                  ? "border-white/20 bg-white text-black"
+                  : "border-white/10 bg-white/5 text-white hover:bg-white/10")
+              }
+            >
+              {t.icon}
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Content */}
+        <div className="mt-6">
+          {tab === "today" && (
+            <TodayView
+              date={date}
+              isToday={date === today}
+              onPrevDay={() => setSelectedDate((d) => addDaysISO(d, -1))}
+              onNextDay={() => setSelectedDate((d) => addDaysISO(d, +1))}
+              habits={activeHabits}
+              tags={state.tags}
+              goals={state.goals}
+              checkedSet={checkedSet}
+              completionPct={completionPct}
+              onToggle={toggleHabitCheck}
+              onEditHabit={(id) =>
+                setHabitEditor({ open: true, habitId: id, mode: "edit" })
+              }
+              programs={PROGRAMS}
+            />
+          )}
+
+          {tab === "habits" && (
+            <HabitsView
+              habits={state.habits}
+              tags={state.tags}
+              goals={state.goals}
+              onEditHabit={(id) =>
+                setHabitEditor({ open: true, habitId: id, mode: "edit" })
+              }
+              onArchive={archiveHabit}
+              onUnarchive={unarchiveHabit}
+              onDelete={deleteHabit} // ← AJOUTE CETTE LIGNE
+              programs={PROGRAMS}
+            />
+          )}
+
+          {tab === "goals" && (
+            <GoalsView
+              goals={state.goals}
+              habits={state.habits}
+              onLink={linkGoalToHabit}
+              onEditGoal={(id) =>
+                setGoalEditor({ open: true, mode: "edit", goalId: id })
+              }
+              onDelete={deleteGoal} // ← AJOUTE ÇA
+            />
+          )}
+
+          {tab === "ranks" && <RanksView friends={friends} />}
+        </div>
+      </div>
+
+      {/* Celebration overlay */}
+
+      <LevelUpPopup
+        open={levelUp.open}
+        level={levelUp.level}
+        rank={levelUp.rank}
+        onDone={() => setLevelUp((s) => ({ ...s, open: false }))}
+      />
+      {/* Toast */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            className="fixed bottom-4 left-1/2 z-50 w-[92%] max-w-md -translate-x-1/2 rounded-2xl border border-white/10 bg-black/70 p-3 backdrop-blur-xl"
+            initial={{ y: 18, opacity: 0, scale: 0.98 }}
+            animate={{ y: 0, opacity: 1, scale: 1 }}
+            exit={{ y: 18, opacity: 0, scale: 0.98 }}
+            transition={{ type: "spring", stiffness: 320, damping: 26 }}
+            onAnimationComplete={() => {
+              const t = setTimeout(() => setToast(null), 2100);
+              return () => clearTimeout(t);
+            }}
+          >
+            <div className="flex items-center gap-3">
+              <div className="grid h-9 w-9 place-items-center rounded-xl bg-white text-black">
+                {toast.icon}
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold">{toast.title}</div>
+                <div className="truncate text-xs text-white/60">
+                  {toast.msg}
+                </div>
+              </div>
+              <button
+                className="ml-auto text-white/60 hover:text-white"
+                onClick={() => setToast(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modals */}
+      <HabitModal
+        open={habitEditor.open}
+        onClose={() =>
+          setHabitEditor({ open: false, habitId: null, mode: "create" })
+        }
+        mode={habitEditor.mode}
+        habitId={habitEditor.habitId}
+        habits={state.habits}
+        tags={state.tags}
+        goals={state.goals}
+        onUpsert={upsertHabit}
+      />
+
+      <TagModal
+        open={tagEditor.open}
+        onClose={() => setTagEditor({ open: false })}
+        tags={state.tags}
+        onAdd={addTag}
+        onRename={renameTag}
+        onDelete={deleteTag}
+      />
+
+      <GoalModal
+        open={goalEditor.open}
+        mode={goalEditor.mode}
+        goalId={goalEditor.goalId}
+        goals={state.goals}
+        onClose={() =>
+          setGoalEditor({ open: false, mode: "create", goalId: null })
+        }
+        onAdd={addGoal}
+        onUpdate={updateGoal}
+      />
+    </div>
+  );
+}
+
+// ------------------------
+// Views
+// ------------------------
+function TodayView({
+  date,
+  isToday,
+  onPrevDay,
+  onNextDay,
+  habits,
+  tags,
+  goals,
+  checkedSet,
+  completionPct,
+  onToggle,
+  onEditHabit,
+  programs,
+}) {
+  const dow = (new Date(date).getDay() + 6) % 7; // Mon=0 ... Sun=6
+  const visibleHabits = habits.filter((h) => {
+    const dows = h?.recurrence?.daysOfWeek;
+    // si pas défini => on affiche
+    if (!Array.isArray(dows) || dows.length === 0) return true;
+    // sinon on affiche seulement si aujourd’hui est inclus
+    return dows.includes(dow);
+  });
+  return (
+    <div className="grid gap-4 lg:grid-cols-3">
+      <Card className="p-5 lg:col-span-2">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={onPrevDay}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white"
+              aria-label="Previous day"
+            >
+              <ChevronLeft size={16} />
+            </button>
+
+            <div>
+              <div className="text-xs text-white/50">{date}</div>
+              <div className="mt-1 text-lg font-semibold">Checklist</div>
+            </div>
+
+            <button
+              onClick={onNextDay}
+              disabled={isToday}
+              className={
+                "inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-white/5"
+              }
+              aria-label="Next day"
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
+
+          <Pill className="border-white/15 bg-white/10">
+            <Check size={14} /> {completionPct}% complete
+          </Pill>
+        </div>
+
+        <Divider />
+
+        {visibleHabits.length === 0 ? (
+          <div className="rounded-2xl border border-white/10 bg-white/5 p-5 text-sm text-white/70">
+            Create your first habit to start earning XP.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {visibleHabits.map((h) => {
+              const checked = checkedSet.has(h.id);
+              const tagNames = (h.tags || [])
+                .map((id) => tags.find((t) => t.id === id)?.name)
+                .filter(Boolean);
+
+              const behaviorLabel = BEHAVIORS.find(
+                (b) => b.id === h.trigger?.behaviorId
+              )?.label;
+              const triggerText =
+                behaviorLabel && h.trigger?.when
+                  ? `${
+                      h.trigger.when === "after" ? "After" : "Before"
+                    } ${behaviorLabel}`
+                  : null;
+
+              const program = h.program?.programId
+                ? programs.find((p) => p.id === h.program.programId)
+                : null;
+              const step = program?.steps?.[h.program?.stepIndex || 0];
+              const stepProg = h.program?.stepProgressDays || 0;
+
+              return (
+                <div
+                  key={h.id}
+                  className={
+                    "group flex flex-col gap-3 rounded-2xl border p-4 transition md:flex-row md:items-center md:justify-between " +
+                    (checked
+                      ? "border-white/10 bg-white/5 text-white opacity-100 hover:opacity-100"
+                      : "border-white/10 bg-white/5 text-white hover:bg-white/10")
+                  }
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        className={
+                          "text-sm font-semibold " +
+                          (checked ? "text-white/30" : "text-white")
+                        }
+                      >
+                        {h.name}
+                      </div>
+                      {tagNames.slice(0, 3).map((tn) => (
+                        <span
+                          key={tn}
+                          className={
+                            "inline-flex items-center rounded-full px-2 py-0.5 text-xs " +
+                            (checked ? "text-white/30" : "text-white")
+                          }
+                        >
+                          {tn}
+                        </span>
+                      ))}
+                      {tagNames.length > 3 && (
+                        <span
+                          className={
+                            "text-xs " +
+                            (checked ? "text-white/30" : "text-white")
+                          }
+                        >
+                          +{tagNames.length - 3}
+                        </span>
+                      )}
+                    </div>
+
+                    <div
+                      className={
+                        "mt-1 text-xs " +
+                        (checked ? "text-white/30" : "text-white")
+                      }
+                    >
+                      Tiny: <span className="font-medium">{h.tiny}</span>
+                    </div>
+
+                    <div
+                      className={
+                        "mt-2 flex flex-wrap gap-2 text-xs " +
+                        (checked ? "text-white/30" : "text-white")
+                      }
+                    >
+                      {triggerText && (
+                        <span
+                          className={
+                            "inline-flex items-center gap-1 rounded-full px-2 py-1 " +
+                            (checked ? "text-white/30" : "text-white")
+                          }
+                        >
+                          <Repeat size={14} /> {triggerText}
+                        </span>
+                      )}
+                      <span
+                        className={
+                          "inline-flex items-center gap-1 rounded-full px-2 py-1 " +
+                          (checked ? "bg-black/10" : "bg-white/10")
+                        }
+                      >
+                        <Clock size={14} /> {formatRecurrence(h.recurrence)}
+                      </span>
+
+                      {program && step && (
+                        <span
+                          className={
+                            "inline-flex items-center gap-1 rounded-full px-2 py-1 " +
+                            (checked ? "bg-black/10" : "bg-white/10")
+                          }
+                        >
+                          <Layers size={14} /> {program.title}: {step.title} (
+                          {stepProg}/{step.days})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="ghost"
+                      onClick={() => onToggle(h.id)}
+                      className={
+                        checked
+                          ? "cursor-default border-white/10 bg-white/5 text-white/50 hover:bg-white/5"
+                          : "border-white/10 bg-white/5 text-white hover:bg-white/10"
+                      }
+                    >
+                      {checked ? (
+                        <>
+                          <CheckCircle2 size={16} />
+                          <span>Completed</span>
+                        </>
+                      ) : (
+                        <>
+                          <Check size={16} />
+                          <span>Check</span>
+                        </>
+                      )}
+                    </Button>
+
+                    <button
+                      onClick={() => onEditHabit(h.id)}
+                      className={
+                        "inline-flex items-center justify-center rounded-xl border border-white/0 " +
+                        "bg-white/0 text-white/20 hover:bg-white/10 hover:text-white"
+                      }
+                    >
+                      <Pencil size={16} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function HabitsView({
+  habits,
+  tags,
+  goals,
+  onEditHabit,
+  onArchive,
+  onUnarchive,
+  onDelete,
+  programs,
+}) {
+  const active = habits.filter((h) => !h.archived);
+  const archived = habits.filter((h) => h.archived);
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <Card className="p-5">
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-semibold">Active habits</div>
+          <Pill className="border-white/15 bg-white/10">{active.length}</Pill>
+        </div>
+        <Divider />
+
+        <div className="space-y-3">
+          {active.length === 0 ? (
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-5 text-sm text-white/70">
+              No active habits.
+            </div>
+          ) : (
+            active.map((h) => (
+              <HabitRow
+                key={h.id}
+                h={h}
+                tags={tags}
+                goals={goals}
+                programs={programs}
+                onEdit={() => onEditHabit(h.id)}
+                right={
+                  <div className="flex gap-2">
+                    <Button variant="danger" onClick={() => onArchive(h.id)}>
+                      Archive
+                    </Button>
+
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        if (
+                          !confirm("Supprimer définitivement cette habitude ?")
+                        )
+                          return;
+                        onDelete(h.id);
+                      }}
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                }
+              />
+            ))
+          )}
+        </div>
+      </Card>
+
+      <Card className="p-5">
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-semibold">Archived</div>
+          <Pill className="border-white/15 bg-white/10">{archived.length}</Pill>
+        </div>
+        <Divider />
+
+        <div className="space-y-3">
+          {archived.length === 0 ? (
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-5 text-sm text-white/70">
+              Nothing archived.
+            </div>
+          ) : (
+            archived.map((h) => (
+              <HabitRow
+                key={h.id}
+                h={h}
+                tags={tags}
+                goals={goals}
+                programs={programs}
+                onEdit={() => onEditHabit(h.id)}
+                right={
+                  <Button variant="ghost" onClick={() => onUnarchive(h.id)}>
+                    Restore
+                  </Button>
+                }
+              />
+            ))
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function HabitRow({ h, tags, goals, programs, onEdit, right }) {
+  const tagNames = (h.tags || [])
+    .map((id) => tags.find((t) => t.id === id)?.name)
+    .filter(Boolean);
+  const goalNames = (h.goalIds || [])
+    .map((id) => goals.find((g) => g.id === id)?.title)
+    .filter(Boolean);
+
+  const behaviorLabel = BEHAVIORS.find(
+    (b) => b.id === h.trigger?.behaviorId
+  )?.label;
+  const triggerText =
+    behaviorLabel && h.trigger?.when
+      ? `${h.trigger.when === "after" ? "After" : "Before"} ${behaviorLabel}`
+      : "No trigger set";
+
+  const program = h.program?.programId
+    ? programs.find((p) => p.id === h.program.programId)
+    : null;
+  const step = program?.steps?.[h.program?.stepIndex || 0];
+
+  return (
+    <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="text-sm font-semibold">{h.name}</div>
+            {tagNames.slice(0, 3).map((tn) => (
+              <span
+                key={tn}
+                className="rounded-full bg-white/10 px-2 py-0.5 text-xs text-white/70"
+              >
+                {tn}
+              </span>
+            ))}
+          </div>
+          <div className="mt-1 text-xs text-white/60">Tiny: {h.tiny}</div>
+          <div className="mt-2 flex flex-wrap gap-2 text-xs text-white/50">
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
+              <Clock size={14} /> {formatRecurrence(h.recurrence)}
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
+              <Repeat size={14} /> {triggerText}
+            </span>
+            {program && step && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
+                <Layers size={14} /> {program.title}: {step.title}
+              </span>
+            )}
+            {goalNames.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
+                <Target size={14} /> {goalNames[0]}
+                {goalNames.length > 1 ? ` +${goalNames.length - 1}` : ""}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" onClick={onEdit}>
+            <Pencil size={16} /> Edit
+          </Button>
+          {right}
+        </div>
+      </div>
+    </div>
+  );
+}
+function GoalsView({ goals, habits, onLink, onEditGoal, onDelete }) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <Card className="p-5">
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-semibold">Goals</div>
+          <Pill className="border-white/15 bg-white/10">{goals.length}</Pill>
+        </div>
+        <Divider />
+
+        <div className="space-y-3">
+          {goals.map((g) => {
+            const linked = habits.filter((h) =>
+              (h.goalIds || []).includes(g.id)
+            );
+            return (
+              <div
+                key={g.id}
+                className="rounded-2xl border border-white/10 bg-white/5 p-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="text-sm font-semibold">{g.title}</div>
+
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => onEditGoal?.(g.id)}
+                      className="inline-flex items-center justify-center rounded-xl p-2 text-white/40 hover:bg-white/10 hover:text-white"
+                      title="Edit"
+                    >
+                      <Pencil size={16} />
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        if (!confirm("Supprimer cet objectif ?")) return;
+                        onDelete(g.id);
+                      }}
+                      className="inline-flex items-center justify-center rounded-xl p-2 text-red-400 hover:bg-white/10"
+                      title="Delete"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>{" "}
+                {g.description ? (
+                  <div className="mt-1 text-xs text-white/60">
+                    {g.description}
+                  </div>
+                ) : null}
+                <div className="mt-3 text-xs text-white/50">
+                  {linked.length} linked habit(s)
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function RanksView({ friends }) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-3">
+      <Card className="p-5 lg:col-span-2">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-sm font-semibold">Leaderboard</div>
+            <div className="mt-1 text-xs text-white/60">
+              Mock friends. Swap with backend for real sync.
+            </div>
+          </div>
+          <Pill className="border-white/15 bg-white/10">
+            <Users size={14} /> {friends.length}
+          </Pill>
+        </div>
+        <Divider />
+        <div className="mt-6 mb-4">
+          <Button
+            variant="danger"
+            onClick={() => {
+              if (!confirm("Réinitialiser ton score ?")) return;
+
+              window.__setState((s) => ({
+                ...s,
+                profile: {
+                  ...s.profile,
+                  xp: 0,
+                },
+                logs: {},
+                achievementCounts: {},
+              }));
+            }}
+          >
+            Réinitialiser mon score
+          </Button>
+        </div>
+        <div className="space-y-2">
+          {friends.map((f, i) => (
+            <div
+              key={f.id}
+              className={
+                "flex items-center justify-between rounded-2xl border px-4 py-3 " +
+                (f.id === "me"
+                  ? "border-white/20 bg-white text-black"
+                  : "border-white/10 bg-white/5")
+              }
+            >
+              <div className="flex items-center gap-3">
+                <div
+                  className={
+                    "grid h-9 w-9 place-items-center rounded-2xl " +
+                    (f.id === "me"
+                      ? "bg-black text-white"
+                      : "bg-white/10 text-white")
+                  }
+                >
+                  {i + 1}
+                </div>
+                <div className="min-w-0">
+                  <div
+                    className={
+                      "text-sm font-semibold " +
+                      (f.id === "me" ? "text-black" : "text-white")
+                    }
+                  >
+                    {f.name}
+                  </div>
+                  <div
+                    className={
+                      "text-xs " +
+                      (f.id === "me" ? "text-black/60" : "text-white/50")
+                    }
+                  >
+                    {f.rank} • Level {f.level}
+                  </div>
+                </div>
+              </div>
+              <div
+                className={
+                  "text-sm font-semibold " +
+                  (f.id === "me" ? "text-black" : "text-white")
+                }
+              >
+                {f.xp} XP
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card className="p-5">
+        <div className="text-sm font-semibold">Rank ladder</div>
+        <div className="mt-2 text-xs text-white/60">Climb by stacking XP.</div>
+        <Divider />
+        <div className="space-y-2">
+          {RANKS.map((r) => (
+            <div
+              key={r.name}
+              className="flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-3 py-2"
+            >
+              <div className="text-sm font-semibold">{r.name}</div>
+              <div className="text-xs text-white/60">Lvl {r.minLevel}+</div>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ------------------------
+// Modals
+// ------------------------
+function ModalShell({
+  open,
+  title,
+  onClose,
+  children,
+  widthClass = "max-w-xl",
+}) {
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+        >
+          <motion.div
+            className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={onClose}
+          />
+          <motion.div
+            className={`relative w-full ${widthClass} overflow-visible rounded-3xl border border-white/15 bg-gradient-to-b from-white/[0.30] to-white/[0.20] shadow-[0_50px_140px_-60px_rgba(0,0,0,0.95)]`}
+            initial={{ scale: 0.96, y: 14, opacity: 0 }}
+            animate={{ scale: 1, y: 0, opacity: 1 }}
+            exit={{ scale: 0.98, y: 10, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 320, damping: 26 }}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+              <div className="text-sm font-semibold">{title}</div>
+              <button
+                className="text-white/60 hover:text-white"
+                onClick={onClose}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-5">{children}</div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+function HabitModal({
+  open,
+  onClose,
+  mode,
+  habitId,
+  habits,
+  tags,
+  goals,
+  onUpsert,
+}) {
+  const existing = useMemo(
+    () => habits.find((h) => h.id === habitId) || null,
+    [habits, habitId]
+  );
+
+  const [name, setName] = useState("");
+  const [tiny, setTiny] = useState("");
+  const [recPreset, setRecPreset] = useState("day:1");
+  const [customUnit, setCustomUnit] = useState("day");
+  const [customInterval, setCustomInterval] = useState(2);
+
+  const [triggerWhen, setTriggerWhen] = useState("after");
+  const [behaviorId, setBehaviorId] = useState(BEHAVIORS[0]?.id || "wake");
+
+  const [selectedTags, setSelectedTags] = useState([]);
+  const [selectedGoals, setSelectedGoals] = useState([]);
+
+  const [programId, setProgramId] = useState("none");
+  const [daysOfWeek, setDaysOfWeek] = useState([0, 1, 2, 3, 4, 5, 6]); // 0=Mon ... 6=Sun
+
+  useEffect(() => {
+    if (!open) return;
+
+    if (existing) {
+      setName(existing.name || "");
+      setTiny(existing.tiny || tinySuggestionFor(existing.name || ""));
+      setSelectedTags(existing.tags || []);
+      setSelectedGoals(existing.goalIds || []);
+      setTriggerWhen(existing.trigger?.when || "after");
+      setBehaviorId(existing.trigger?.behaviorId || BEHAVIORS[0]?.id || "wake");
+      const r = existing.recurrence || { unit: "day", interval: 1 };
+      setRecPreset(`${r.unit}:${r.interval}`);
+      setCustomUnit(r.unit);
+      setCustomInterval(r.interval);
+      setProgramId(existing.program?.programId || "none");
+      setDaysOfWeek(existing.daysOfWeek || [0, 1, 2, 3, 4, 5, 6]);
+    } else {
+      setName("");
+      setTiny("");
+      setSelectedTags([]);
+      setSelectedGoals([]);
+      setTriggerWhen("after");
+      setBehaviorId(BEHAVIORS[0]?.id || "wake");
+      setRecPreset("day:1");
+      setCustomUnit("day");
+      setCustomInterval(2);
+      setProgramId("none");
+      setDaysOfWeek(existing?.recurrence?.daysOfWeek || [0, 1, 2, 3, 4, 5, 6]);
+    }
+  }, [open, existing]);
+
+  const recurrence = useMemo(() => {
+    if (recPreset === "custom")
+      return { unit: customUnit, interval: Number(customInterval) || 1 };
+    const [u, i] = recPreset.split(":");
+    return { unit: u, interval: Number(i) || 1 };
+  }, [recPreset, customUnit, customInterval]);
+
+  function toggleInList(list, id) {
+    const set = new Set(list);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    return Array.from(set);
+  }
+
+  function applyTinySuggestion() {
+    setTiny(tinySuggestionFor(name));
+  }
+
+  function startProgram(pid) {
+    if (pid === "none") return;
+    const p = PROGRAMS.find((x) => x.id === pid);
+    if (!p) return;
+    if (!name) setName(p.suggestedHabitName);
+    setTiny(`Target: ${p.steps[0]?.target || "Start tiny"}`);
+    setRecPreset("day:1");
+  }
+
+  function save() {
+    const clean = name.trim();
+    if (!clean) return;
+
+    const h = existing
+      ? { ...existing }
+      : {
+          id: "habit_" + uid(),
+          createdAt: Date.now(),
+          archived: false,
+        };
+
+    const next = {
+      ...h,
+      name: clean,
+      tiny: (tiny || tinySuggestionFor(clean)).trim(),
+      recurrence: {
+        ...recurrence,
+        // seulement utile pour Daily
+        daysOfWeek:
+          recPreset === "day:1"
+            ? daysOfWeek?.length
+              ? daysOfWeek
+              : [0, 1, 2, 3, 4, 5, 6]
+            : undefined,
+      },
+      tags: selectedTags,
+      goalIds: selectedGoals,
+      trigger: { when: triggerWhen, behaviorId },
+      program:
+        programId === "none"
+          ? null
+          : existing?.program?.programId === programId
+          ? existing.program
+          : { programId, stepIndex: 0, stepProgressDays: 0 },
+    };
+
+    onUpsert(next);
+    onClose();
+  }
+
+  return (
+    <ModalShell
+      open={open}
+      title={mode === "edit" ? "Edit habit" : "New habit"}
+      onClose={onClose}
+    >
+      <div className="grid gap-6">
+        {/* TOP — 2 COLONNES */}
+        <div className="grid grid-cols-2 gap-6">
+          {/* HABIT NAME */}
+          <Card className="p-4">
+            <div className="grid gap-4">
+              <div>
+                <div className="text-xs text-white/60">Habit name</div>
+                <div className="mt-2">
+                  <Input
+                    value={name}
+                    onChange={setName}
+                    placeholder='e.g. "Read"'
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <div className="text-xs text-white/60">Make it tiny</div>
+                  <button
+                    className="text-xs text-white/70 hover:text-white"
+                    onClick={applyTinySuggestion}
+                  >
+                    Auto-suggest
+                  </button>
+                </div>
+                <div className="mt-2">
+                  <Input
+                    value={tiny}
+                    onChange={setTiny}
+                    placeholder='e.g. "Read 1 page."'
+                  />
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          {/* WHEN */}
+          <Card className="p-4">
+            <div className="grid gap-4">
+              <div className="text-sm font-semibold">When</div>
+
+              <div>
+                <div className="text-xs text-white/60">Recurrence</div>
+                <div className="mt-2">
+                  <Select
+                    value={recPreset}
+                    onChange={setRecPreset}
+                    options={[
+                      ...RECURRENCE_PRESETS.map((p) => ({
+                        label: p.label,
+                        value: `${p.unit}:${p.interval}`,
+                      })),
+                      { label: "Custom…", value: "custom" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {recurrence.unit === "day" && (
+                <div>
+                  <div className="text-xs text-white/60">Days</div>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(
+                      (label, i) => {
+                        const on = daysOfWeek.includes(i);
+                        return (
+                          <button
+                            key={label}
+                            onClick={() =>
+                              setDaysOfWeek((prev) =>
+                                prev.includes(i)
+                                  ? prev.filter((d) => d !== i)
+                                  : [...prev, i]
+                              )
+                            }
+                            className={
+                              "rounded-full px-3 py-1 text-xs transition " +
+                              (on
+                                ? "bg-white text-black"
+                                : "border border-white/10 text-white/60 hover:bg-white/10")
+                            }
+                          >
+                            {label}
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </Card>
+        </div>
+
+        {/* CONTEXT — FULL WIDTH */}
+        <Card className="p-4">
+          <div className="grid gap-4">
+            <div className="text-sm font-semibold">Context</div>
+
+            <div>
+              <div className="text-xs text-white/60">Trigger</div>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <Select
+                  value={triggerWhen}
+                  onChange={setTriggerWhen}
+                  options={[
+                    { label: "After", value: "after" },
+                    { label: "Before", value: "before" },
+                  ]}
+                />
+                <Select
+                  value={behaviorId}
+                  onChange={setBehaviorId}
+                  options={BEHAVIORS.map((b) => ({
+                    label: b.label,
+                    value: b.id,
+                  }))}
+                />
+              </div>
+              <div className="mt-2 text-xs text-white/40">
+                {triggerWhen === "after" ? "After" : "Before"}{" "}
+                {BEHAVIORS.find((b) => b.id === behaviorId)?.label}, I do{" "}
+                {name || "this habit"}.
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <MultiSelectDropdown
+                title="Tags"
+                items={tags.map((t) => ({ id: t.id, label: t.name }))}
+                selectedIds={selectedTags}
+                onToggle={(id) => setSelectedTags((s) => toggleInList(s, id))}
+              />
+
+              <MultiSelectDropdown
+                title="Goals"
+                items={goals.map((g) => ({ id: g.id, label: g.title }))}
+                selectedIds={selectedGoals}
+                onToggle={(id) => setSelectedGoals((s) => toggleInList(s, id))}
+              />
+            </div>
+          </div>
+        </Card>
+
+        {/* BUTTONS — CENTER BOTTOM */}
+        <div className="mt-8 flex justify-center gap-4">
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button onClick={save}>Save</Button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+function TagModal({ open, onClose, tags, onAdd, onRename, onDelete }) {
+  const [newName, setNewName] = useState("");
+  const [editing, setEditing] = useState({ id: null, name: "" });
+
+  useEffect(() => {
+    if (!open) return;
+    setNewName("");
+    setEditing({ id: null, name: "" });
+  }, [open]);
+
+  return (
+    <ModalShell
+      open={open}
+      title="Tags"
+      onClose={onClose}
+      widthClass="max-w-lg"
+    >
+      <div className="grid gap-4">
+        <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+          <div className="text-xs text-white/60">Add a tag</div>
+          <div className="mt-2 flex gap-2">
+            <Input
+              value={newName}
+              onChange={setNewName}
+              placeholder="e.g. Energy"
+            />
+            <Button
+              onClick={() => {
+                onAdd(newName);
+                setNewName("");
+              }}
+            >
+              <Plus size={16} /> Add
+            </Button>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          {tags.map((t) => {
+            const isEditing = editing.id === t.id;
+            return (
+              <div
+                key={t.id}
+                className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/5 p-3"
+              >
+                <div className="min-w-0">
+                  {isEditing ? (
+                    <Input
+                      value={editing.name}
+                      onChange={(v) => setEditing((e) => ({ ...e, name: v }))}
+                    />
+                  ) : (
+                    <div className="truncate text-sm font-semibold">
+                      {t.name}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {isEditing ? (
+                    <>
+                      <Button
+                        variant="ghost"
+                        onClick={() => {
+                          onRename(t.id, editing.name);
+                          setEditing({ id: null, name: "" });
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        onClick={() => setEditing({ id: null, name: "" })}
+                      >
+                        Cancel
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        variant="ghost"
+                        onClick={() => setEditing({ id: t.id, name: t.name })}
+                      >
+                        <Pencil size={16} />
+                      </Button>
+                      <Button variant="danger" onClick={() => onDelete(t.id)}>
+                        Delete
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {tags.length === 0 && (
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-5 text-sm text-white/70">
+              No tags yet.
+            </div>
+          )}
+        </div>
+
+        <div className="flex justify-end">
+          <Button variant="ghost" onClick={onClose}>
+            Done
+          </Button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+function GoalModal({
+  open,
+  onClose,
+  mode = "create",
+  goalId,
+  goals = [],
+  onAdd,
+  onUpdate,
+}) {
+  const [title, setTitle] = useState("");
+  const [desc, setDesc] = useState("");
+  const existing = useMemo(
+    () => goals.find((g) => g.id === goalId) || null,
+    [goals, goalId]
+  );
+  useEffect(() => {
+    if (!open) return;
+
+    if (mode === "edit" && existing) {
+      setTitle(existing.title || "");
+      setDesc(existing.description || "");
+    } else {
+      setTitle("");
+      setDesc("");
+    }
+  }, [open, mode, existing]);
+
+  return (
+    <ModalShell
+      open={open}
+      title={mode === "edit" ? "Edit goal" : "New goal"}
+      onClose={onClose}
+      widthClass="max-w-lg"
+    >
+      <div className="grid gap-4">
+        <div>
+          <div className="text-xs text-white/60">Title</div>
+          <div className="mt-2">
+            <Input
+              value={title}
+              onChange={setTitle}
+              placeholder='e.g. "Run a 10K"'
+            />
+          </div>
+        </div>
+        <div>
+          <div className="text-xs text-white/60">Description (optional)</div>
+          <div className="mt-2">
+            <Input
+              value={desc}
+              onChange={setDesc}
+              placeholder="One sentence."
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            onClick={() => {
+              if (mode === "edit" && goalId) {
+                onUpdate(goalId, title, desc);
+              } else {
+                onAdd(title, desc);
+              }
+              onClose();
+            }}
+          >
+            <Plus size={16} /> Save
+          </Button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+// ------------------------
+// Helpers
+// ------------------------
+function formatRecurrence(r) {
+  if (!r) return "—";
+  const unit = r.unit;
+  const n = r.interval || 1;
+  if (n === 1) {
+    if (unit === "day") return "Daily";
+    if (unit === "week") return "Weekly";
+    if (unit === "month") return "Monthly";
+    if (unit === "year") return "Yearly";
+  }
+  const label =
+    unit === "day"
+      ? "days"
+      : unit === "week"
+      ? "weeks"
+      : unit === "month"
+      ? "months"
+      : "years";
+  return `Every ${n} ${label}`;
+}
+function LevelUpPopup({ open, level, rank, onDone }) {
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => onDone?.(), 2100);
+    return () => clearTimeout(t);
+  }, [open, onDone]);
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+        >
+          <motion.div
+            className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+          />
+
+          <motion.div
+            className="relative mx-4 w-full max-w-md overflow-hidden rounded-3xl border border-white/15 bg-gradient-to-b from-white/[0.30] to-white/[0.20] p-6 shadow-[0_40px_120px_-40px_rgba(0,0,0,0.95)]"
+            initial={{ scale: 0.92, y: 16, opacity: 0 }}
+            animate={{ scale: 1, y: 0, opacity: 1 }}
+            exit={{ scale: 0.98, y: 10, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 320, damping: 24 }}
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="grid h-11 w-11 place-items-center rounded-2xl bg-white text-black">
+                  <Trophy size={18} />
+                </div>
+                <div>
+                  <div className="text-xs text-white/60">Level Up</div>
+                  <div className="text-lg font-semibold text-white">
+                    Level {level}
+                  </div>
+                </div>
+              </div>
+
+              <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 py-1 text-xs text-white/80">
+                <Flame size={14} /> {rank}
+              </span>
+            </div>
+
+            <div className="mt-4 text-sm text-white/70">
+              New rank status unlocked. Keep stacking wins.
+            </div>
+
+            <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-white/10">
+              <motion.div
+                className="h-full rounded-full bg-white"
+                initial={{ width: "0%" }}
+                animate={{ width: "100%" }}
+                transition={{ duration: 0.7, ease: "easeOut" }}
+              />
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
